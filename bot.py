@@ -1,8 +1,8 @@
 import os
 import asyncio
 import time
-import sqlite3
 import mercadopago
+import libsql_client
 from fastapi import FastAPI, Request
 import uvicorn
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -14,15 +14,18 @@ VIP_CHANNEL_ID = int(os.environ.get("VIP_CHANNEL_ID"))
 VALOR_VITALICIO = float(os.environ.get("VALOR_VITALICIO", "19.90"))
 VALOR_MENSAL = float(os.environ.get("VALOR_MENSAL", "9.90"))
 
+TURSO_URL = os.environ.get("TURSO_URL").replace("libsql://", "https://")
+TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN")
+
 DIAS_MENSAL = 30
 SEGUNDOS_MENSAL = DIAS_MENSAL * 86400
 
 sdk = mercadopago.SDK(MP_ACCESS_TOKEN)
 app = FastAPI()
 tg_app = Application.builder().token(TELEGRAM_TOKEN).build()
+db = libsql_client.create_client_sync(url=TURSO_URL, auth_token=TURSO_AUTH_TOKEN)
 
-conn = sqlite3.connect("pagamentos.db", check_same_thread=False)
-conn.execute("""
+db.execute("""
     CREATE TABLE IF NOT EXISTS vendas (
         payment_id TEXT PRIMARY KEY,
         user_id INTEGER,
@@ -30,14 +33,13 @@ conn.execute("""
         entregue INTEGER DEFAULT 0
     )
 """)
-conn.execute("""
+db.execute("""
     CREATE TABLE IF NOT EXISTS assinaturas (
         user_id INTEGER PRIMARY KEY,
         expira_em INTEGER,
         ativo INTEGER DEFAULT 1
     )
 """)
-conn.commit()
 
 @app.get("/")
 @app.get("/ping")
@@ -85,11 +87,10 @@ async def gerar_pix(update: Update, context: ContextTypes.DEFAULT_TYPE):
     payment_id = str(pagamento["id"])
     copia_e_cola = pagamento["point_of_interaction"]["transaction_data"]["qr_code"]
 
-    conn.execute(
+    db.execute(
         "INSERT INTO vendas (payment_id, user_id, plano) VALUES (?, ?, ?)",
-        (payment_id, user_id, plano)
+        [payment_id, user_id, plano]
     )
-    conn.commit()
 
     await query.message.reply_text(
         f"✅ **Pix gerado ({descricao})!**\n\n"
@@ -114,35 +115,33 @@ async def webhook_pix(request: Request):
     if payment_id:
         info = sdk.payment().get(payment_id)["response"]
         if info.get("status") == "approved":
-            cursor = conn.execute(
+            res = db.execute(
                 "SELECT user_id, plano, entregue FROM vendas WHERE payment_id = ?",
-                (payment_id,)
+                [payment_id]
             )
-            linha = cursor.fetchone()
             
-            if linha and linha[2] == 0:
-                user_id, plano, _ = linha
-                conn.execute("UPDATE vendas SET entregue = 1 WHERE payment_id = ?", (payment_id,))
+            if res.rows and res.rows[0][2] == 0:
+                user_id = int(res.rows[0][0])
+                plano = str(res.rows[0][1])
+                db.execute("UPDATE vendas SET entregue = 1 WHERE payment_id = ?", [payment_id])
 
                 agora = int(time.time())
                 if plano == "mensal":
-                    # Se já tinha assinatura ativa, soma 30 dias ao prazo restante
-                    cur_sub = conn.execute("SELECT expira_em, ativo FROM assinaturas WHERE user_id = ?", (user_id,))
-                    sub = cur_sub.fetchone()
-                    base_tempo = sub[0] if (sub and sub[1] == 1 and sub[0] > agora) else agora
+                    res_sub = db.execute("SELECT expira_em, ativo FROM assinaturas WHERE user_id = ?", [user_id])
+                    if res_sub.rows and int(res_sub.rows[0][1]) == 1 and int(res_sub.rows[0][0]) > agora:
+                        base_tempo = int(res_sub.rows[0][0])
+                    else:
+                        base_tempo = agora
                     novo_vencimento = base_tempo + SEGUNDOS_MENSAL
 
-                    conn.execute(
+                    db.execute(
                         "INSERT OR REPLACE INTO assinaturas (user_id, expira_em, ativo) VALUES (?, ?, 1)",
-                        (user_id, novo_vencimento)
+                        [user_id, novo_vencimento]
                     )
                     aviso_plano = f"Seu acesso mensal é válido por **{DIAS_MENSAL} dias**."
                 else:
-                    # Garante que não seja removido caso tivesse assinatura mensal anterior
-                    conn.execute("DELETE FROM assinaturas WHERE user_id = ?", (user_id,))
+                    db.execute("DELETE FROM assinaturas WHERE user_id = ?", [user_id])
                     aviso_plano = "Seu acesso é **vitalício**."
-
-                conn.commit()
 
                 link_unico = await tg_app.bot.create_chat_invite_link(
                     chat_id=VIP_CHANNEL_ID,
@@ -165,18 +164,16 @@ async def webhook_pix(request: Request):
 
 async def verificar_expiracoes():
     while True:
-        await asyncio.sleep(3600)  # Verifica a cada 1 hora
+        await asyncio.sleep(3600)
         agora = int(time.time())
-        cursor = conn.execute("SELECT user_id FROM assinaturas WHERE ativo = 1 AND expira_em <= ?", (agora,))
-        vencidos = cursor.fetchall()
+        res = db.execute("SELECT user_id FROM assinaturas WHERE ativo = 1 AND expira_em <= ?", [agora])
 
-        for (user_id,) in vencidos:
+        for row in res.rows:
+            user_id = int(row[0])
             try:
-                # Remove do canal e desbane em seguida para permitir renovação futura
                 await tg_app.bot.ban_chat_member(chat_id=VIP_CHANNEL_ID, user_id=user_id)
                 await tg_app.bot.unban_chat_member(chat_id=VIP_CHANNEL_ID, user_id=user_id)
-                conn.execute("UPDATE assinaturas SET ativo = 0 WHERE user_id = ?", (user_id,))
-                conn.commit()
+                db.execute("UPDATE assinaturas SET ativo = 0 WHERE user_id = ?", [user_id])
 
                 await tg_app.bot.send_message(
                     chat_id=user_id,
